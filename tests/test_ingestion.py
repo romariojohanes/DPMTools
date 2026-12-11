@@ -27,6 +27,14 @@ def test_csv_xlsx_provenance_and_strings(run_pair):
     assert (run.directory / 'legacy.parquet').exists()
 
 
+def test_gprs_identifier_and_bnum_text_format_is_preserved_for_both_sources(run_pair):
+    row = cdr(GPRS_CHARGING_ID='000001.0', BNUM='T               QCI_5')
+    run = run_pair(legacy=[row], saas=[row], xlsx=True)
+    for source in ('legacy', 'saas'):
+        assert run.rows(f'SELECT GPRS_CHARGING_ID, BNUM FROM {source}') == [{
+            'GPRS_CHARGING_ID': '000001.0', 'BNUM': 'T               QCI_5'}]
+
+
 def test_multiple_files_and_directories(tmp_path):
     left = tmp_path / 'legacy'
     right = tmp_path / 'saas'

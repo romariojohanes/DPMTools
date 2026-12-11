@@ -11,7 +11,8 @@ import duckdb
 from openpyxl import load_workbook
 
 from core.monitoring import OperationStopped
-from core.schema import FIELDS, IDENTIFIERS, NULLS, NUMERIC, REQUIRED_VALUES, InputOptions, canonical, quote
+from core.schema import (EXACT_TEXT_IDENTIFIERS, FIELDS, IDENTIFIERS, NULLS, NUMERIC,
+                         REQUIRED_VALUES, InputOptions, canonical, quote)
 from core.xlsx_stream import streaming_workbook
 
 
@@ -401,6 +402,12 @@ def normalize(run, source, options):
             typed.append(f'{date_value} AS {ref}')
         else:
             if field in IDENTIFIERS:
+                if field in EXACT_TEXT_IDENTIFIERS:
+                    # These fields are identifiers, never quantities.  Keep
+                    # significant source formatting such as leading zeroes,
+                    # decimal-looking text, and internal whitespace intact.
+                    typed.append(ref)
+                    continue
                 numeric_form = f"regexp_full_match({ref}, '[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?') AND (contains({ref}, '.') OR contains(lower({ref}), 'e') OR starts_with({ref}, '-'))"
                 expanded = f'expanded_{field}'
                 safe = f"{expanded} IS NOT NULL AND try_cast({expanded} AS DECIMAL(38,15)) >= 0 AND try_cast({expanded} AS DECIMAL(38,15)) < 1000000000000000 AND regexp_full_match(split_part({expanded}, '.', 2), '0*')"

@@ -124,7 +124,8 @@ def test_directional_voice_sms_profiles(run_pair):
 def test_approved_default_matching_profiles():
     assert MATCH_PROFILES['GPRS'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
-        'VOLUME_CHARGED_UNITS', 'VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL']
+        'VOLUME_CHARGED_UNITS', 'VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL',
+        'GPRS_CHARGING_ID', 'BNUM']
     assert MATCH_PROFILES['VOICE'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
         'ANUM', 'BNUM', 'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL']
@@ -136,12 +137,11 @@ def test_approved_default_matching_profiles():
     assert MATCH_PROFILES['SMS-MT'][-1] == 'BNUM'
 
 
-def test_gprs_ignores_charging_id_and_matches_equivalent_exact_volume(run_pair):
+def test_gprs_charging_id_is_part_of_key(run_pair):
     run = run_pair(
-        legacy=[cdr(GPRS_CHARGING_ID='', VOLUME_CHARGED_UNITS='60')],
+        legacy=[cdr(GPRS_CHARGING_ID='LEFT', VOLUME_CHARGED_UNITS='60')],
         saas=[cdr(GPRS_CHARGING_ID='DIFFERENT', VOLUME_CHARGED_UNITS='60.000')])
-    assert run.rows('SELECT status FROM cdr_matches') == [{'status': 'MATCHED_SAME_RATING'}]
-    assert '60.000000000000' in run.rows('SELECT match_key FROM cdr_matches')[0]['match_key']
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
 
 
 def test_different_gprs_volume_values_produce_different_keys(run_pair):
@@ -159,13 +159,35 @@ def test_gprs_added_volume_fields_disambiguate_records(run_pair, field):
     assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
 
 
-def test_gprs_numeric_key_normalization_and_charging_id_exclusion(run_pair):
+def test_gprs_numeric_key_normalization_and_charging_id_inclusion(run_pair):
     run = run_pair(
         legacy=[cdr(GPRS_CHARGING_ID='legacy-id', VOLUME_INCOMING='64', VOLUME_OUTGOING='65', VOLUME_TOTAL='129')],
         saas=[cdr(GPRS_CHARGING_ID='saas-id', VOLUME_INCOMING='64.000', VOLUME_OUTGOING='65.0', VOLUME_TOTAL='129.000')])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
+@pytest.mark.parametrize('field, left, right', [
+    ('GPRS_CHARGING_ID', '000001', '1'),
+    ('BNUM', 'T               QCI_5', 'T               QCI_6'),
+    ('BNUM', 'T  QCI_5', 'T QCI_5'),
+])
+def test_gprs_text_key_fields_disambiguate_without_normalizing_text(run_pair, field, left, right):
+    run = run_pair(legacy=[cdr(**{field: left})], saas=[cdr(**{field: right})])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
+def test_gprs_identical_text_key_fields_match_with_leading_zeroes_and_spaces(run_pair):
+    value = '000001'
+    bnum = 'T               QCI_5'
+    run = run_pair(legacy=[cdr(GPRS_CHARGING_ID=value, BNUM=bnum)],
+                   saas=[cdr(GPRS_CHARGING_ID=value, BNUM=bnum)])
     assert run.rows('SELECT status FROM cdr_matches') == [{'status': 'MATCHED_SAME_RATING'}]
-    key = run.rows('SELECT match_key FROM cdr_matches')[0]['match_key']
-    assert 'legacy-id' not in key and 'saas-id' not in key
+
+
+def test_gprs_blank_text_key_fields_are_incomplete(run_pair):
+    run = run_pair(legacy=[cdr(GPRS_CHARGING_ID='', BNUM='')],
+                   saas=[cdr(GPRS_CHARGING_ID='', BNUM='')])
+    assert run.rows('SELECT status FROM cdr_matches') == [{'status': 'DUPLICATE_OR_AMBIGUOUS'}]
 
 
 def test_added_numeric_key_field_null_and_invalid_values_are_explicit(run_pair):
@@ -241,8 +263,8 @@ def test_invalid_volume_fails_validation_without_silent_key_conversion(run_pair)
 
 
 def test_duplicate_volume_keys_remain_ambiguous_without_pairing(run_pair):
-    left = [cdr(GPRS_CHARGING_ID=str(i), VOLUME_CHARGED_UNITS='60') for i in range(2)]
-    right = [cdr(GPRS_CHARGING_ID='other', VOLUME_CHARGED_UNITS='60.0')]
+    left = [cdr(GPRS_CHARGING_ID='same', VOLUME_CHARGED_UNITS='60') for _ in range(2)]
+    right = [cdr(GPRS_CHARGING_ID='same', VOLUME_CHARGED_UNITS='60.0')]
     run = run_pair(legacy=left, saas=right)
     match = run.rows('SELECT status,legacy_id,saas_id,legacy_count,saas_count FROM cdr_matches')
     assert match == [{'status': 'DUPLICATE_OR_AMBIGUOUS', 'legacy_id': None, 'saas_id': None,
