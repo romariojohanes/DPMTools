@@ -90,7 +90,7 @@ def test_currency_change_attribution_is_separate(run_pair):
 
 def test_full_field_audit_and_custom_profiles(run_pair):
     run = run_pair(saas=[cdr(SERVICE='changed')], full_audit=True)
-    assert run.rows("SELECT field FROM field_differences WHERE field='SERVICE'")
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
     for service in ('VOICE', 'SMS'):
         run = run_pair(legacy=[cdr(SERVICE_TYPE=service)], saas=[cdr(SERVICE_TYPE=service)])
         assert run.meta['result'] == 'MATCH'
@@ -125,7 +125,7 @@ def test_approved_default_matching_profiles():
     assert MATCH_PROFILES['GPRS'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
         'VOLUME_CHARGED_UNITS', 'VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL',
-        'GPRS_CHARGING_ID', 'BNUM']
+        'GPRS_CHARGING_ID', 'BNUM', 'SERVICE']
     assert MATCH_PROFILES['VOICE'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
         'ANUM', 'BNUM', 'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL']
@@ -142,6 +142,27 @@ def test_gprs_charging_id_is_part_of_key(run_pair):
         legacy=[cdr(GPRS_CHARGING_ID='LEFT', VOLUME_CHARGED_UNITS='60')],
         saas=[cdr(GPRS_CHARGING_ID='DIFFERENT', VOLUME_CHARGED_UNITS='60.000')])
     assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
+def test_gprs_service_is_part_of_key(run_pair):
+    run = run_pair(
+        legacy=[cdr(SERVICE='IGPRS4G')],
+        saas=[cdr(SERVICE='IGPRS_')])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+    run = run_pair(
+        legacy=[cdr(SERVICE='IGPRS4G'), cdr(SERVICE='IGPRS4G')],
+        saas=[cdr(SERVICE='IGPRS4G'), cdr(SERVICE='IGPRS4G')])
+    assert run.rows('SELECT status,legacy_count,saas_count FROM cdr_matches') == [
+        {'status': 'DUPLICATE_OR_AMBIGUOUS', 'legacy_count': 2, 'saas_count': 2}]
+
+
+def test_gprs_service_values_match_only_the_same_service(run_pair):
+    run = run_pair(
+        legacy=[cdr(SERVICE='IGPRS4G'), cdr(SERVICE='IGPRS_')],
+        saas=[cdr(SERVICE='IGPRS_'), cdr(SERVICE='IGPRS4G')])
+    assert run.rows('SELECT status FROM cdr_matches') == [
+        {'status': 'MATCHED_SAME_RATING'}, {'status': 'MATCHED_SAME_RATING'}]
 
 
 def test_different_gprs_volume_values_produce_different_keys(run_pair):
