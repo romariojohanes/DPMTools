@@ -1,10 +1,14 @@
 """Streaming Excel output; financial decimals are exact text, never Excel floats."""
 import csv
 import hashlib
+from contextlib import suppress
 from decimal import Decimal, localcontext, ROUND_HALF_EVEN
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
+from xml.parsers import expat
+from zipfile import ZipFile
 
 from core.engine import exact_filter_clause
 from core.schema import quote
@@ -12,6 +16,7 @@ from core.variance import enhanced_query
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -31,6 +36,7 @@ REPORTS = {
     'Revenue Variance Attribution': ['revenue_attribution'],
 }
 EXCEL_MAX_ROWS = 1_048_576
+EXCEL_BATCH_ROWS = 2_000
 # Streamlit buffers download data in memory; use the existing local-export cap.
 FILTERED_DOWNLOAD_LIMIT_BYTES = 25 * 1024 * 1024
 EXTRACT_LIMIT = 50_000
@@ -38,16 +44,22 @@ DETAIL_TABLES = {'cdr_details', 'rating_differences', 'legacy_only', 'saas_only'
                  'ambiguous_records', 'field_differences', 'revenue_attribution', 'issues'}
 
 def cdr_all_records_query(run):
-    details = enhanced_query(run, 'cdr_details')
-    return f'''SELECT d.*,
-    coalesce(l.IMSI,s.IMSI) AS IMSI, coalesce(l.ANUM,s.ANUM) AS ANUM,
-    coalesce(l.BNUM,s.BNUM) AS BNUM,
-    coalesce(l.GPRS_CHARGING_ID,s.GPRS_CHARGING_ID) AS GPRS_CHARGING_ID,
-    l.TAX_AMOUNT_TAP AS legacy_tax_amount, s.TAX_AMOUNT_TAP AS saas_tax_amount,
-    l.FINAL_TAX_AMOUNT AS legacy_final_tax_amount, s.FINAL_TAX_AMOUNT AS saas_final_tax_amount,
-    l.RATE AS legacy_rate, s.RATE AS saas_rate,
+    return _cdr_records_with_source_fields(enhanced_query(run, 'cdr_details'))
+
+
+def _cdr_records_with_source_fields(details, staged_legacy=None):
+    projection = f'd.* EXCLUDE ({staged_legacy})' if staged_legacy else 'd.*'
+    legacy = f'd.{staged_legacy}' if staged_legacy else 'l'
+    legacy_join = '' if staged_legacy else 'LEFT JOIN legacy l ON d.legacy_id=l.record_id'
+    return f'''SELECT {projection},
+    coalesce({legacy}.IMSI,s.IMSI) AS IMSI, coalesce({legacy}.ANUM,s.ANUM) AS ANUM,
+    coalesce({legacy}.BNUM,s.BNUM) AS BNUM,
+    coalesce({legacy}.GPRS_CHARGING_ID,s.GPRS_CHARGING_ID) AS GPRS_CHARGING_ID,
+    {legacy}.TAX_AMOUNT_TAP AS legacy_tax_amount, s.TAX_AMOUNT_TAP AS saas_tax_amount,
+    {legacy}.FINAL_TAX_AMOUNT AS legacy_final_tax_amount, s.FINAL_TAX_AMOUNT AS saas_final_tax_amount,
+    {legacy}.RATE AS legacy_rate, s.RATE AS saas_rate,
     d.rating_difference AS revenue_variance
-    FROM ({details}) d LEFT JOIN legacy l ON d.legacy_id=l.record_id
+    FROM ({details}) d {legacy_join}
     LEFT JOIN saas s ON d.saas_id=s.record_id'''
 
 
@@ -63,18 +75,25 @@ def _cells(sheet, values, header=False):
         # Excel counts can also exceed 15 significant digits; preserve such integers.
         if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10**15:
             value = str(value)
-        cell = WriteOnlyCell(sheet, value=value)
-        if isinstance(value, str):
-            cell.data_type = 's'  # prevent formula injection from filenames/raw input
         if header:
+            cell = WriteOnlyCell(sheet, value=value)
+            cell.data_type = 's'
             cell.font = Font(bold=True, color='FFFFFF')
             cell.fill = PatternFill('solid', fgColor='183153')
-        yield cell
+            yield cell
+        elif isinstance(value, str) and (value.startswith('=') or value in ERROR_CODES):
+            cell = WriteOnlyCell(sheet, value=value)
+            cell.data_type = 's'  # Keep source text literal, including formulas and Excel errors.
+            yield cell
+        else:
+            yield value
 
 
-def _sheet(workbook, name, headers):
+def _sheet(workbook, name, headers, *, detail=False):
     sheet = workbook.create_sheet(name[:31])
     sheet.freeze_panes = 'A2'
+    if detail:
+        _format_detail_sheet(sheet, headers)
     sheet.append(list(_cells(sheet, headers, True)))
     return sheet
 
@@ -124,23 +143,49 @@ def export_all_records_xlsx(run, destination=None, checkpoint=None, filters=None
     return _export_cdr_xlsx(run, target, query, parameters, checkpoint)
 
 
-def export_filtered_records_xlsx(run, filters=None, *, expected_rows=None, checkpoint=None):
+def export_filtered_records_xlsx(run, filters=None, *, expected_rows=None, checkpoint=None,
+                                 batch_size=EXCEL_BATCH_ROWS):
     """Export the table's exact selection without pagination or saved-run writes."""
     if run.meta['status'] != 'COMPLETED':
         raise ValueError('Record export requires a completed run.')
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError('Excel export batch size must be a positive number of rows.')
     columns = [row[0] for row in run.con.execute('DESCRIBE cdr_details').fetchall()]
     where, parameters = exact_filter_clause(columns, filters)
-    count = run.con.execute('SELECT count(*) FROM cdr_details' + where, parameters).fetchone()[0]
-    if expected_rows is not None and count != expected_rows:
-        raise ValueError(f'Filtered count changed: table displayed {expected_rows:,}, found {count:,}. Refresh the table and retry.')
-    # Keep d.* and the existing reporting projection, including columns in older
-    # completed runs. Never rebuild views, rerun matching, or save run metadata.
-    query = f'SELECT * FROM ({cdr_all_records_query(run)}) export_data{where}'
-    folder = run.directory / 'reports'
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f'CDR_Matching_Details_Filtered_{uuid4().hex[:12]}.xlsx'
-    return _export_cdr_xlsx(run, target, query, parameters, checkpoint, expected_rows=count,
-                           percentage_scale=run.settings.decimal_scale)
+    details = enhanced_query(run, 'cdr_details')
+    export_id = uuid4().hex
+    stage = f'filtered_export_{export_id}'
+    selected = f'{stage}.main.selected'
+    # Execute the detail query and each enrichment join in separate phases so
+    # their hash tables do not compete for memory. The scratch database retains
+    # SQL types that can change in CSV or Parquet round trips.
+    with TemporaryDirectory(dir=run.temp_directory, prefix='filtered-export-') as scratch:
+        database = Path(scratch) / 'selected.duckdb'
+        run.con.execute(f'ATTACH {quote(str(database))} AS {stage}')
+        try:
+            count = run.con.execute(
+                f'CREATE TABLE {selected} AS SELECT * FROM ({details}) d{where}', parameters
+            ).fetchone()[0]
+            if expected_rows is not None and count != expected_rows:
+                raise ValueError(f'Filtered count changed: table displayed {expected_rows:,}, found {count:,}.'
+                                 ' Refresh the table and retry.')
+            enriched = f'{stage}.main.enriched'
+            legacy = f'legacy_fields_{export_id}'
+            run.con.execute(f'''CREATE TABLE {enriched} AS
+                SELECT d.*, struct_pack(IMSI := l.IMSI, ANUM := l.ANUM, BNUM := l.BNUM,
+                    GPRS_CHARGING_ID := l.GPRS_CHARGING_ID, TAX_AMOUNT_TAP := l.TAX_AMOUNT_TAP,
+                    FINAL_TAX_AMOUNT := l.FINAL_TAX_AMOUNT, RATE := l.RATE) AS {legacy}
+                FROM {selected} d LEFT JOIN legacy l ON d.legacy_id=l.record_id''')
+            run.con.execute(f'DROP TABLE {selected}')
+            projection = _cdr_records_with_source_fields(f'SELECT * FROM {enriched}', staged_legacy=legacy)
+            query = f'SELECT * FROM ({projection}) export_data'
+            folder = run.directory / 'reports'
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f'CDR_Matching_Details_Filtered_{export_id[:12]}.xlsx'
+            return _export_cdr_xlsx(run, target, query, [], checkpoint, expected_rows=count,
+                                   percentage_scale=run.settings.decimal_scale, batch_size=batch_size)
+        finally:
+            run.con.execute(f'DETACH {stage}')
 
 
 def _rating_variance_percentage(legacy_amount, difference, scale):
@@ -152,51 +197,86 @@ def _rating_variance_percentage(legacy_amount, difference, scale):
         return (difference * 100 / legacy_amount).quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_EVEN)
 
 
-def _export_cdr_xlsx(run, target, query, parameters, checkpoint=None, expected_rows=None, percentage_scale=None):
+def _xlsx_sheet_row_counts(path, sheets):
+    """Verify saved XML counts without constructing millions of Excel cells."""
+    with ZipFile(path) as archive:
+        for sheet in sheets:
+            rows = 0
+
+            def count_row(name, _attributes):
+                nonlocal rows
+                if name == 'http://schemas.openxmlformats.org/spreadsheetml/2006/main row':
+                    rows += 1
+
+            parser = expat.ParserCreate(namespace_separator=' ')
+            parser.StartElementHandler = count_row
+            with archive.open(sheet.path.lstrip('/')) as xml:
+                parser.ParseFile(xml)
+            yield rows
+
+
+def _discard_sheet_xml(workbook):
+    # OpenPyXL 3.1.5 removes write-only sheet files only when archiving each
+    # sheet. Workbook.close() by itself leaves these files until process exit.
+    for sheet in workbook:
+        writer = sheet._writer
+        if writer is not None and Path(writer.out).exists():
+            try:
+                if not sheet.closed:
+                    with suppress(Exception):
+                        sheet.close()
+            finally:
+                writer.close()
+                writer.cleanup()
+
+
+def _export_cdr_xlsx(run, target, query, parameters, checkpoint=None, expected_rows=None,
+                     percentage_scale=None, batch_size=EXCEL_BATCH_ROWS):
     """Shared bounded-memory writer for existing and filtered CDR exports."""
     temporary = target.with_suffix('.tmp.xlsx')
     workbook = Workbook(write_only=True)
-    cursor = run.con.execute(query, parameters)
-    headers = [column[0] for column in cursor.description]
-    add_percentage = percentage_scale is not None and 'Rating Variance (%)' not in headers
-    if add_percentage:
-        amount_index, difference_index = headers.index('legacy_amount'), headers.index('rating_difference')
-        headers.append('Rating Variance (%)')
-    sheet = _sheet(workbook, 'CDR Matching Details', headers)
-    _format_detail_sheet(sheet, headers)
     written = 0
-    _checkpoint(checkpoint, 'all_records_export_start', target=str(target))
     try:
-        while rows := cursor.fetchmany(2000):
+        _checkpoint(checkpoint, 'all_records_export_start', target=str(target))
+        # DuckDB's SELECT produces a native streaming result. Python receives
+        # bounded tuples (including Decimal values) through fetchmany().
+        cursor = run.con.execute(query, parameters)
+        headers = [column[0] for column in cursor.description]
+        add_percentage = percentage_scale is not None and 'Rating Variance (%)' not in headers
+        if add_percentage:
+            amount_index, difference_index = headers.index('legacy_amount'), headers.index('rating_difference')
+            headers.append('Rating Variance (%)')
+        sheet = _sheet(workbook, 'CDR Matching Details', headers, detail=True)
+        rows_per_sheet = EXCEL_MAX_ROWS - 1
+        while rows := cursor.fetchmany(batch_size):
             for row in rows:
                 if add_percentage:
                     row = (*row, _rating_variance_percentage(row[amount_index], row[difference_index], percentage_scale))
-                if written and written % (EXCEL_MAX_ROWS - 1) == 0:
-                    sheet = _sheet(workbook, f'CDR Details {written // (EXCEL_MAX_ROWS - 1) + 1}', headers)
-                    _format_detail_sheet(sheet, headers)
-                sheet.append(list(_cells(sheet, row)))
+                if written and written % rows_per_sheet == 0:
+                    sheet.close()
+                    sheet = _sheet(workbook, f'CDR Details {written // rows_per_sheet + 1}', headers, detail=True)
+                sheet.append(_cells(sheet, row))
                 written += 1
             _checkpoint(checkpoint, 'all_records_batch', rows_written=written)
         if expected_rows is not None and written != expected_rows:
             raise ValueError(f'Filtered export count mismatch: expected {expected_rows}, found {written}.')
-        workbook.save(temporary)
-        verification = load_workbook(temporary, read_only=True, data_only=False)
-        try:
-            verified_rows = sum(max(sum(1 for _ in sheet.iter_rows()) - 1, 0)
-                                for sheet in verification.worksheets)
-            if verified_rows != written:
-                raise ValueError(f'XLSX row count mismatch: expected {written}, found {verified_rows}.')
-        finally:
-            verification.close()
+        with temporary.open('w+b') as archive:
+            workbook.save(archive)
+        expected_counts = [1 + min(rows_per_sheet, written - offset)
+                           for offset in range(0, max(written, 1), rows_per_sheet)]
+        verified_counts = list(_xlsx_sheet_row_counts(temporary, workbook.worksheets))
+        if verified_counts != expected_counts:
+            raise ValueError(f'XLSX worksheet row count mismatch: expected {expected_counts}, found {verified_counts}.')
+        digest = _sha256_file(temporary)
         temporary.replace(target)
     except BaseException:
-        for sheet in workbook:
-            if not sheet.closed:
-                sheet.close()
-        workbook.close()
-        temporary.unlink(missing_ok=True)
+        try:
+            _discard_sheet_xml(workbook)
+        finally:
+            temporary.unlink(missing_ok=True)
         raise
-    digest = _sha256_file(target)
+    finally:
+        workbook.close()
     _checkpoint(checkpoint, 'all_records_export_complete', target=str(target), rows=written,
                 bytes=target.stat().st_size, sha256=digest)
     return target, written, digest

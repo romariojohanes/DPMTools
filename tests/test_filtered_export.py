@@ -2,8 +2,12 @@
 import hashlib
 import tracemalloc
 from itertools import zip_longest
+from pathlib import Path
+from zipfile import ZipFile
 
+import duckdb
 from openpyxl import load_workbook
+from openpyxl.worksheet._writer import ALL_TEMP_FILES
 import pytest
 
 from core.engine import Run
@@ -212,6 +216,7 @@ def test_historical_completed_run_and_columns_remain_unchanged(tmp_path, monkeyp
 def test_large_export_keeps_python_memory_and_cursor_batches_bounded(tmp_path):
     directory = historical_fixture(tmp_path, rows=12001)
     batches = []
+    batch_size = 321
 
     class BoundedCursor:
         def __init__(self, connection):
@@ -234,7 +239,7 @@ def test_large_export_keeps_python_memory_and_cursor_batches_bounded(tmp_path):
             return self.connection.fetchone()
 
         def fetchmany(self, size):
-            assert size <= 2000
+            assert size == batch_size
             batch = self.connection.fetchmany(size)
             batches.append(len(batch))
             return batch
@@ -244,14 +249,97 @@ def test_large_export_keeps_python_memory_and_cursor_batches_bounded(tmp_path):
         run.con = BoundedCursor(connection)
         tracemalloc.start()
         try:
-            path, count, _ = reporting.export_filtered_records_xlsx(run, {'HPMN': 'BELBX'}, expected_rows=12001)
+            path, count, _ = reporting.export_filtered_records_xlsx(
+                run, {'HPMN': 'BELBX'}, expected_rows=12001, batch_size=batch_size)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
             run.con = connection
     assert count == 12001 and path.is_file()
-    assert sum(batches) == count and max(batches) == 2000
-    assert peak < 32 * 1024 * 1024  # Python only; DuckDB retains its configured memory budget.
+    assert sum(batches) == count and max(batches) == batch_size
+    assert peak < 32 * 1024 * 1024  # Native DuckDB memory is tested separately.
+
+
+def test_filtered_export_survives_original_four_join_memory_failure(tmp_path):
+    settings = Settings(memory_limit='96MB', threads=1, max_temp_directory_size='4GB')
+    with Run.create(tmp_path / 'runs', settings) as run:
+        run.con.execute('''CREATE TABLE legacy AS SELECT i AS record_id,
+            'operator' || (i % 1000)::VARCHAR AS HPMN,
+            repeat(md5(i::VARCHAR), 4) AS IMSI, repeat(md5(i::VARCHAR), 2) AS ANUM,
+            ANUM AS BNUM, ANUM AS GPRS_CHARGING_ID,
+            0.004::DECIMAL(38,24) AS TAX_AMOUNT_TAP, 0.005::DECIMAL(38,24) AS FINAL_TAX_AMOUNT,
+            0.0001::DECIMAL(38,24) AS RATE FROM range(2200000) r(i)''')
+        run.con.execute('CREATE TABLE saas AS SELECT * FROM legacy')
+        run.con.execute('''CREATE TABLE cdr_matches AS SELECT record_id AS legacy_id, record_id AS saas_id,
+            'GPRS:' || IMSI AS match_key, 'GPRS' AS profile, 'MATCHED_SAME_RATING' AS status FROM legacy''')
+        run.con.execute('''CREATE VIEW cdr_details AS SELECT m.*, coalesce(l.HPMN, s.HPMN) AS HPMN,
+            l.IMSI AS legacy_file, s.IMSI AS saas_file, l.RATE AS legacy_amount, s.RATE AS saas_amount,
+            s.RATE - l.RATE AS rating_difference, 0::DECIMAL(38,24) AS rating_variance_pct
+            FROM cdr_matches m LEFT JOIN legacy l ON m.legacy_id=l.record_id
+            LEFT JOIN saas s ON m.saas_id=s.record_id''')
+        run.meta['status'] = 'COMPLETED'
+        run.save()
+        directory = run.directory
+
+    with Run(directory) as run:
+        query = f'SELECT * FROM ({reporting.cdr_all_records_query(run)}) export_data WHERE HPMN = ?'
+        assert run.con.execute('EXPLAIN ' + query, ['operator0']).fetchone()[1].count('HASH_JOIN') == 4
+        with pytest.raises(duckdb.OutOfMemoryException):
+            cursor = run.con.execute(query, ['operator0'])
+            for _ in iter(lambda: cursor.fetchmany(2000), []):
+                pass
+    with Run(directory) as run:
+        path, count, _ = reporting.export_filtered_records_xlsx(
+            run, {'HPMN': 'operator0'}, expected_rows=2200)
+        assert not list(run.temp_directory.glob('filtered-export-*'))
+    _, records = workbook_records(path)
+    assert count == len(records) == 2200
+    assert {record['legacy_id'] for record in records} == set(range(0, 2200000, 1000))
+    assert {record['legacy_tax_amount'] for record in records} == {'0.004000000000000000000000'}
+
+
+def test_multi_million_filtered_export_uses_real_excel_sheet_limit(tmp_path):
+    records_per_sheet = 1_048_575
+    count = 2 * records_per_sheet + 5
+    with Run.create(tmp_path / 'runs', Settings(memory_limit='128MB', threads=1)) as run:
+        run.con.execute('''CREATE TABLE legacy (
+            record_id BIGINT, IMSI VARCHAR, ANUM VARCHAR, BNUM VARCHAR, GPRS_CHARGING_ID VARCHAR,
+            TAX_AMOUNT_TAP DECIMAL(38,24), FINAL_TAX_AMOUNT DECIMAL(38,24), RATE DECIMAL(38,24))''')
+        run.con.execute('CREATE TABLE saas AS SELECT * FROM legacy')
+        run.con.execute(f'''CREATE VIEW cdr_details AS SELECT i AS match_key,
+            CASE WHEN i < {count} THEN 'KEEP' ELSE 'DROP' END AS HPMN,
+            NULL::BIGINT AS legacy_id, NULL::BIGINT AS saas_id,
+            NULL::DECIMAL(38,24) AS legacy_amount, NULL::DECIMAL(38,24) AS rating_difference,
+            NULL::DECIMAL(38,24) AS rating_variance_pct FROM range({count + 41}) r(i)''')
+        run.meta['status'] = 'COMPLETED'
+        path, written, _ = reporting.export_filtered_records_xlsx(run, {'HPMN': 'KEEP'}, expected_rows=count)
+        assert not list(run.temp_directory.glob('filtered-export-*'))
+    assert written == count
+
+    # Count physical XLSX rows independently of the writer's XML verification.
+    with ZipFile(path) as archive:
+        counts = []
+        marker = b'<row '
+        for index in range(1, 4):
+            tail = b''
+            rows = 0
+            with archive.open(f'xl/worksheets/sheet{index}.xml') as sheet:
+                while chunk := sheet.read(1024 * 1024):
+                    block = tail + chunk
+                    rows += block.count(marker)
+                    tail = block[-(len(marker) - 1):]
+            counts.append(rows)
+    assert counts == [1_048_576, 1_048_576, 6]
+    workbook = load_workbook(path, read_only=True)
+    try:
+        assert len(workbook.sheetnames) == 3
+        for sheet in workbook:
+            rows = sheet.values
+            assert next(rows)[:4] == ('match_key', 'HPMN', 'legacy_id', 'saas_id')
+            assert next(rows)[1] == 'KEEP'
+            rows.close()
+    finally:
+        workbook.close()
 
 
 def test_stale_count_and_invalid_filters_do_not_publish(run_pair):
@@ -271,13 +359,30 @@ def test_filtered_export_rejects_incomplete_run(run_pair):
     assert not list((run.directory / 'reports').glob('CDR_Matching_Details_Filtered*'))
 
 
-def test_interrupted_filtered_export_does_not_publish(run_pair):
-    run = run_pair()
+@pytest.mark.parametrize('failure', ['all_records_export_start', 'all_records_batch', 'save'])
+def test_failed_filtered_export_removes_staging_and_workbook_files(run_pair, monkeypatch, failure):
+    run = run_pair(legacy=[cdr(IMSI='001'), cdr(IMSI='002')], saas=[cdr(IMSI='001'), cdr(IMSI='002')])
+    monkeypatch.setattr(reporting, 'EXCEL_MAX_ROWS', 2)
+    scratch_files = set(ALL_TEMP_FILES)
+    observed_sheets = []
 
     def interrupt(event):
-        if event['event'] == 'all_records_batch':
-            raise InterruptedError('cancel export')
+        if event['event'] == failure:
+            observed_sheets.extend(set(ALL_TEMP_FILES) - scratch_files)
+            raise InterruptedError('forced export failure')
 
-    with pytest.raises(InterruptedError, match='cancel export'):
+    def fail_save(_workbook, archive):
+        observed_sheets.extend(set(ALL_TEMP_FILES) - scratch_files)
+        archive.write(b'partial workbook')
+        raise InterruptedError('forced export failure')
+
+    if failure == 'save':
+        monkeypatch.setattr(reporting.Workbook, 'save', fail_save)
+    with pytest.raises(InterruptedError, match='forced export failure'):
         reporting.export_filtered_records_xlsx(run, checkpoint=interrupt)
+    assert len(observed_sheets) == (0 if failure == 'all_records_export_start' else 2)
+    assert all(not Path(path).exists() for path in observed_sheets)
+    assert set(ALL_TEMP_FILES) == scratch_files
     assert not list((run.directory / 'reports').glob('CDR_Matching_Details_Filtered*'))
+    assert not list(run.temp_directory.glob('filtered-export-*'))
+    assert not run.con.execute("SELECT database_name FROM duckdb_databases() WHERE prefix(database_name, 'filtered_export_')").fetchall()
