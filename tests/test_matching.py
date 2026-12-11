@@ -96,6 +96,9 @@ def test_full_field_audit_and_custom_profiles(run_pair):
         assert run.meta['result'] == 'MATCH'
     run = run_pair(legacy=[cdr(GPRS_CHARGING_ID='1')], saas=[cdr(GPRS_CHARGING_ID='2')], matching_profiles={'GPRS': ['IMSI', 'EVENT_DATE']})
     assert run.rows('SELECT status FROM cdr_matches')[0]['status'] == 'MATCHED_SAME_RATING'
+    run = run_pair(legacy=[cdr(VOLUME_TOTAL='64')], saas=[cdr(VOLUME_TOTAL='65')],
+                   matching_profiles={'GPRS': ['IMSI', 'EVENT_DATE', 'VOLUME_TOTAL']})
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
     with pytest.raises(ValueError, match='non-rating'):
         run_pair(matching_profiles={'GPRS': ['IMSI', 'RATED_AMOUNT_TAP']})
 
@@ -121,9 +124,12 @@ def test_directional_voice_sms_profiles(run_pair):
 def test_approved_default_matching_profiles():
     assert MATCH_PROFILES['GPRS'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
-        'VOLUME_CHARGED_UNITS']
-    assert MATCH_PROFILES['VOICE-MO'][-2:] == ['ANUM', 'VOLUME_CHARGED_UNITS']
-    assert MATCH_PROFILES['VOICE-MT'][-2:] == ['BNUM', 'VOLUME_CHARGED_UNITS']
+        'VOLUME_CHARGED_UNITS', 'VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL']
+    assert MATCH_PROFILES['VOICE'] == [
+        'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'EVENT_END_TIME', 'VPMN', 'HPMN',
+        'ANUM', 'BNUM', 'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL']
+    assert MATCH_PROFILES['VOICE-MO'][-3:] == ['ANUM', 'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL']
+    assert MATCH_PROFILES['VOICE-MT'][-3:] == ['BNUM', 'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL']
     assert MATCH_PROFILES['SMS'] == [
         'IMSI', 'EVENT_DATE', 'EVENT_BEGIN_TIME', 'VPMN', 'HPMN', 'ANUM', 'BNUM']
     assert MATCH_PROFILES['SMS-MO'][-1] == 'ANUM'
@@ -145,6 +151,48 @@ def test_different_gprs_volume_values_produce_different_keys(run_pair):
     assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
 
 
+@pytest.mark.parametrize('field', ['VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL'])
+def test_gprs_added_volume_fields_disambiguate_records(run_pair, field):
+    run = run_pair(
+        legacy=[cdr(GPRS_CHARGING_ID='legacy-id', **{field: '64'})],
+        saas=[cdr(GPRS_CHARGING_ID='saas-id', **{field: '65'})])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
+def test_gprs_numeric_key_normalization_and_charging_id_exclusion(run_pair):
+    run = run_pair(
+        legacy=[cdr(GPRS_CHARGING_ID='legacy-id', VOLUME_INCOMING='64', VOLUME_OUTGOING='65', VOLUME_TOTAL='129')],
+        saas=[cdr(GPRS_CHARGING_ID='saas-id', VOLUME_INCOMING='64.000', VOLUME_OUTGOING='65.0', VOLUME_TOTAL='129.000')])
+    assert run.rows('SELECT status FROM cdr_matches') == [{'status': 'MATCHED_SAME_RATING'}]
+    key = run.rows('SELECT match_key FROM cdr_matches')[0]['match_key']
+    assert 'legacy-id' not in key and 'saas-id' not in key
+
+
+def test_added_numeric_key_field_null_and_invalid_values_are_explicit(run_pair):
+    null_run = run_pair(
+        legacy=[cdr(VOLUME_INCOMING='')],
+        saas=[cdr(VOLUME_INCOMING='')])
+    assert null_run.rows('SELECT status FROM cdr_matches') == [{'status': 'DUPLICATE_OR_AMBIGUOUS'}]
+    assert {row['reason'] for row in null_run.rows('SELECT reason FROM ambiguous_records')} == {
+        'INCOMPLETE_OR_UNSUPPORTED_KEY'}
+
+    invalid_run = run_pair(
+        legacy=[cdr(VOLUME_INCOMING='not-a-number')],
+        saas=[cdr(VOLUME_INCOMING='1')])
+    assert invalid_run.meta['status'] == 'VALIDATION_FAILED'
+    assert invalid_run.rows("SELECT field,code FROM issues WHERE field='VOLUME_INCOMING'") == [
+        {'field': 'VOLUME_INCOMING', 'code': 'INVALID_DECIMAL'}]
+
+
+@pytest.mark.parametrize('field', ['VOLUME_CHARGED_UNITS', 'DURATION_TOTAL'])
+def test_generic_voice_added_fields_disambiguate_records(run_pair, field):
+    common = {'SERVICE_TYPE': 'VOICE', 'ANUM': 'A', 'BNUM': 'B'}
+    run = run_pair(
+        legacy=[cdr(**common, **{field: '64'})],
+        saas=[cdr(**common, **{field: '65'})])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
 @pytest.mark.parametrize(('service', 'number_field'), [('VOICE-MO', 'ANUM'), ('VOICE-MT', 'BNUM')])
 def test_directional_voice_uses_volume_in_key(run_pair, service, number_field):
     common = {'SERVICE_TYPE': service, number_field: '0012345'}
@@ -157,6 +205,15 @@ def test_directional_voice_uses_volume_in_key(run_pair, service, number_field):
         legacy=[cdr(**common, VOLUME_CHARGED_UNITS='120')],
         saas=[cdr(**common, VOLUME_CHARGED_UNITS='121')])
     assert {row['status'] for row in different.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
+
+
+@pytest.mark.parametrize(('service', 'number_field'), [('VOICE-MO', 'ANUM'), ('VOICE-MT', 'BNUM')])
+def test_directional_voice_duration_is_in_key(run_pair, service, number_field):
+    common = {'SERVICE_TYPE': service, number_field: '0012345', 'VOLUME_CHARGED_UNITS': '120'}
+    run = run_pair(
+        legacy=[cdr(**common, DURATION_TOTAL='30')],
+        saas=[cdr(**common, DURATION_TOTAL='31')])
+    assert {row['status'] for row in run.rows('SELECT status FROM cdr_matches')} == {'LEGACY_ONLY', 'SAAS_ONLY'}
 
 
 def test_null_volume_is_ambiguous_but_zero_is_a_complete_key(run_pair):

@@ -2,7 +2,10 @@
 from core.schema import FIELDS, NUMERIC, COMPARISON_FIELDS, MATCH_PROFILES, quote
 from core.variance import percentage_sql
 
-APPROVED_NUMERIC_KEY_FIELDS = {'VOLUME_CHARGED_UNITS'}
+APPROVED_NUMERIC_KEY_FIELDS = {
+    'VOLUME_INCOMING', 'VOLUME_OUTGOING', 'VOLUME_TOTAL',
+    'VOLUME_CHARGED_UNITS', 'DURATION_TOTAL',
+}
 
 
 def validate_profiles(profiles):
@@ -15,7 +18,7 @@ def validate_profiles(profiles):
             raise ValueError('Each matching profile needs distinct key fields.')
         if any(key not in FIELDS or (key in NUMERIC and key not in APPROVED_NUMERIC_KEY_FIELDS)
                or key == 'CURRENCY' or key in ('RATE_UNIT', 'ROUNDED_UNIT_ID') for key in keys):
-            raise ValueError('Matching keys must use known non-rating fields; VOLUME_CHARGED_UNITS is the only approved numeric key field.')
+            raise ValueError('Matching keys must use known non-rating fields; only usage and duration numeric fields are approved.')
     return profiles
 
 
